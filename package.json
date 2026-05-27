@@ -6,12 +6,20 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "npm run build"
+    "test": "node --test",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "npm run lint && npm run test && npm run format:check && npm run build"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2"
   },
   "devDependencies": {
-    "esbuild": "^0.27.0"
+    "@eslint/js": "^10.0.1",
+    "esbuild": "^0.27.0",
+    "eslint": "^10.4.0",
+    "globals": "^17.6.0",
+    "prettier": "^3.8.3"
   }
 }

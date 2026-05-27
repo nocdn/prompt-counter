@@ -1,3 +1,378 @@
+// src/constants.js
+var WINDOW_MS = 3 * 60 * 60 * 1e3;
+var LIMIT = 160;
+var STORAGE_KEYS = {
+  counterState: "counterState",
+  databaseUrl: "databaseUrl",
+  pendingIncrements: "pendingIncrements",
+  recentPromptIds: "recentPromptIds"
+};
+var DEFAULT_COUNTER_STATE = {
+  windowStartedAt: null,
+  count: 0,
+  updatedAt: null,
+  syncStatus: "local",
+  syncError: null
+};
+var REMOTE_REFRESH_MS = 60 * 1e3;
+var RECENT_MESSAGE_LIMIT = 250;
+var RESET_ALARM_NAME = "chatgpt-prompt-counter-reset";
+var SCHEMA_VERSION = 1;
+
+// src/background/counter-state.js
+function normalizeCounterState(state, now = Date.now()) {
+  const started = Number.isFinite(state?.windowStartedAt) ? state.windowStartedAt : null;
+  const active = started && now - started < WINDOW_MS;
+  return {
+    windowStartedAt: active ? started : null,
+    count: active ? Math.max(0, Number(state?.count) || 0) : 0,
+    updatedAt: Number.isFinite(state?.updatedAt) ? state.updatedAt : now,
+    syncStatus: state?.syncStatus || "local",
+    syncError: state?.syncError || null,
+    limit: LIMIT,
+    windowMs: WINDOW_MS
+  };
+}
+function incrementCounterState(current, now = Date.now(), syncPatch = {}) {
+  const normalized = normalizeCounterState(current || DEFAULT_COUNTER_STATE, now);
+  const active = isActiveWindow(normalized, now);
+  return normalizeCounterState(
+    {
+      windowStartedAt: active ? normalized.windowStartedAt : now,
+      count: active ? normalized.count + 1 : 1,
+      updatedAt: now,
+      ...syncPatch
+    },
+    now
+  );
+}
+function isActiveWindow(state, now = Date.now()) {
+  return Number.isFinite(state?.windowStartedAt) && now - state.windowStartedAt < WINDOW_MS;
+}
+function getResetAt(state) {
+  const normalized = normalizeCounterState(state);
+  return normalized.windowStartedAt ? normalized.windowStartedAt + WINDOW_MS : null;
+}
+function filterActiveIncrements(increments, now = Date.now()) {
+  return (Array.isArray(increments) ? increments : []).filter((increment) => {
+    return Number.isFinite(increment?.timeStamp) && now - increment.timeStamp < WINDOW_MS;
+  });
+}
+function isDuplicatePromptId(recentPromptIds, messageId, now = Date.now()) {
+  if (!messageId) return false;
+  return filterRecentPromptIds(recentPromptIds, now).some((entry) => entry.messageId === messageId);
+}
+function addRecentPromptId(recentPromptIds, messageId, now = Date.now(), limit = 250) {
+  const active = filterRecentPromptIds(recentPromptIds, now);
+  if (!messageId || active.some((entry) => entry.messageId === messageId)) return active;
+  active.push({ messageId, timeStamp: now });
+  return active.slice(-limit);
+}
+function filterRecentPromptIds(recentPromptIds, now = Date.now()) {
+  return (Array.isArray(recentPromptIds) ? recentPromptIds : []).filter((entry) => {
+    return typeof entry?.messageId === "string" && Number.isFinite(entry?.timeStamp) && now - entry.timeStamp < WINDOW_MS;
+  });
+}
+function toPendingIncrement(prompt) {
+  return {
+    messageId: prompt?.messageId || null,
+    timeStamp: Number.isFinite(prompt?.timeStamp) ? prompt.timeStamp : Date.now()
+  };
+}
+
+// src/background/errors.js
+function describeError(error) {
+  if (!error) return "Unknown error";
+  if (typeof error === "string") return error;
+  return error.message || String(error);
+}
+
+// src/background/controller.js
+function createCounterController({
+  storage,
+  sync,
+  enqueue,
+  notifyTab: notifyTab2,
+  broadcastState: broadcastState2,
+  scheduleResetAlarm: scheduleResetAlarm2,
+  now = () => Date.now()
+}) {
+  async function recordPrompt(prompt) {
+    return enqueue(async () => {
+      const timestamp = prompt.timeStamp || now();
+      if (await storage.isDuplicatePrompt(prompt.messageId, timestamp)) {
+        const state2 = await storage.getState();
+        await notifyTab2(prompt.tabId, state2);
+        return state2;
+      }
+      const databaseUrl = await storage.getDatabaseUrl();
+      if (databaseUrl) {
+        try {
+          const remoteState = await sync.syncRemoteIncrements(databaseUrl, [
+            ...await storage.getPendingIncrements(),
+            toPendingIncrement(prompt)
+          ]);
+          await storage.clearPendingIncrements();
+          const state2 = await storage.saveState({
+            ...remoteState,
+            syncStatus: "synced",
+            syncError: null
+          });
+          sync.setCache(state2);
+          await notifyTab2(prompt.tabId, state2);
+          return state2;
+        } catch (error) {
+          await storage.addPendingIncrement(prompt);
+          const localState = await storage.incrementLocal(timestamp, {
+            syncStatus: "sync-error",
+            syncError: describeError(error)
+          });
+          await notifyTab2(prompt.tabId, localState);
+          return localState;
+        }
+      }
+      const state = await storage.incrementLocal(timestamp, { syncStatus: "local", syncError: null });
+      await notifyTab2(prompt.tabId, state);
+      return state;
+    });
+  }
+  async function getDisplayState({ refreshRemote = false } = {}) {
+    return enqueue(async () => {
+      const databaseUrl = await storage.getDatabaseUrl();
+      if (databaseUrl && refreshRemote) {
+        const cached = sync.readFreshCache();
+        if (cached) return cached;
+        try {
+          await replayPendingIncrements(databaseUrl);
+          const remoteState = await sync.readRemoteCounter(databaseUrl);
+          const state = await storage.saveState({
+            ...remoteState,
+            syncStatus: "synced",
+            syncError: null
+          });
+          sync.setCache(state);
+          return state;
+        } catch (error) {
+          return storage.saveState({
+            ...await storage.getState(),
+            syncStatus: "sync-error",
+            syncError: describeError(error)
+          });
+        }
+      }
+      return storage.saveState(await storage.getState());
+    });
+  }
+  async function saveDatabaseUrl(databaseUrl) {
+    const trimmed = String(databaseUrl || "").trim();
+    if (!trimmed) throw new Error("Enter a DATABASE_URL, or use Clear to remove the current one.");
+    sync.validateDatabaseUrl(trimmed);
+    await storage.saveDatabaseUrl(trimmed);
+    sync.clearCache();
+  }
+  async function clearDatabaseUrl() {
+    await storage.clearDatabaseUrl();
+    await storage.clearPendingIncrements();
+    sync.clearCache();
+    return storage.saveState({ ...await storage.getState(), syncStatus: "local", syncError: null });
+  }
+  async function getDatabaseStatus() {
+    return { isSet: Boolean(await storage.getDatabaseUrl()) };
+  }
+  async function getDebugInfo() {
+    const state = normalizeCounterState(await storage.getState(), now());
+    return {
+      state,
+      resetAt: state.windowStartedAt ? state.windowStartedAt + state.windowMs : null,
+      databaseUrlSet: Boolean(await storage.getDatabaseUrl()),
+      pendingIncrements: (await storage.getPendingIncrements()).length,
+      lastSyncError: state.syncError,
+      syncMode: state.syncStatus
+    };
+  }
+  async function testDatabase() {
+    return enqueue(async () => {
+      const databaseUrl = await storage.getDatabaseUrl();
+      if (!databaseUrl) throw new Error("DATABASE_URL is not set.");
+      sync.validateDatabaseUrl(databaseUrl);
+      await sync.ensureRemoteSchema(databaseUrl, { force: true });
+      await replayPendingIncrements(databaseUrl);
+      const state = await storage.saveState({
+        ...await sync.readRemoteCounter(databaseUrl),
+        syncStatus: "synced",
+        syncError: null
+      });
+      sync.setCache(state);
+      return { state };
+    });
+  }
+  async function replayPendingIncrements(databaseUrl) {
+    const pending = await storage.getPendingIncrements();
+    if (!pending.length) {
+      await storage.clearPendingIncrements();
+      return null;
+    }
+    const remoteState = await sync.syncRemoteIncrements(databaseUrl, pending);
+    await storage.clearPendingIncrements();
+    sync.setCache({ ...remoteState, syncStatus: "synced" });
+    return remoteState;
+  }
+  async function handleResetAlarm(alarm) {
+    if (alarm.name !== RESET_ALARM_NAME) return;
+    const state = await storage.saveState(await storage.getState());
+    await scheduleResetAlarm2(state);
+    await broadcastState2(state);
+  }
+  return {
+    recordPrompt,
+    getDisplayState,
+    saveDatabaseUrl,
+    clearDatabaseUrl,
+    getDatabaseStatus,
+    getDebugInfo,
+    testDatabase,
+    handleResetAlarm
+  };
+}
+
+// src/background/notifications.js
+async function notifyTab(chromeApi, tabId, state) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  await chromeApi.tabs.sendMessage(tabId, { type: "pc:state", state }).catch(() => {
+  });
+}
+async function broadcastState(chromeApi, state) {
+  const tabs = await chromeApi.tabs.query({ url: ["https://chatgpt.com/*", "https://chat.openai.com/*"] }).catch(() => []);
+  await Promise.all(tabs.map((tab) => notifyTab(chromeApi, tab.id, state)));
+}
+
+// src/background/queue.js
+function createPromiseQueue() {
+  let queue = Promise.resolve();
+  return function enqueue(fn) {
+    const run = queue.then(fn, fn);
+    queue = run.catch(() => {
+    });
+    return run;
+  };
+}
+
+// src/background/request-detection.js
+var promptRequestUrls = [
+  "*://chatgpt.com/backend-api/f/conversation",
+  "*://chat.openai.com/backend-api/f/conversation"
+];
+function readPromptSignal(details) {
+  if (details.method !== "POST") return null;
+  const bodyText = readRequestBody(details.requestBody);
+  if (!bodyText) return null;
+  let body;
+  try {
+    body = JSON.parse(bodyText);
+  } catch {
+    return null;
+  }
+  if (body.action !== "next" || !Array.isArray(body.messages)) return null;
+  const userMessage = body.messages.find((message) => {
+    return message?.author?.role === "user" && message?.content?.content_type;
+  });
+  if (!userMessage) return null;
+  return {
+    messageId: userMessage.id || null,
+    model: typeof body.model === "string" ? body.model : null
+  };
+}
+function readRequestBody(requestBody) {
+  const raw = requestBody?.raw;
+  if (!raw || !raw.length) return "";
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
+  for (const part of raw) {
+    if (part.bytes) text += decoder.decode(part.bytes, { stream: true });
+  }
+  text += decoder.decode();
+  return text;
+}
+
+// src/background/storage.js
+function createStorageAdapter(chromeApi, { onStateSaved } = {}) {
+  async function ensureAccess() {
+    const access = { accessLevel: "TRUSTED_CONTEXTS" };
+    if (chromeApi.storage.local.setAccessLevel) await chromeApi.storage.local.setAccessLevel(access);
+    if (chromeApi.storage.session?.setAccessLevel) await chromeApi.storage.session.setAccessLevel(access);
+  }
+  async function ensureCounterState() {
+    const { counterState } = await chromeApi.storage.local.get(STORAGE_KEYS.counterState);
+    if (!counterState) {
+      await saveState(DEFAULT_COUNTER_STATE);
+    }
+  }
+  async function getState() {
+    const { counterState } = await chromeApi.storage.local.get(STORAGE_KEYS.counterState);
+    return normalizeCounterState(counterState || DEFAULT_COUNTER_STATE);
+  }
+  async function saveState(state) {
+    const normalized = normalizeCounterState(state);
+    await chromeApi.storage.local.set({ [STORAGE_KEYS.counterState]: normalized });
+    await onStateSaved?.(normalized);
+    return normalized;
+  }
+  async function incrementLocal(now, syncPatch) {
+    return saveState(incrementCounterState(await getState(), now, syncPatch));
+  }
+  async function getDatabaseUrl() {
+    const { databaseUrl } = await chromeApi.storage.local.get(STORAGE_KEYS.databaseUrl);
+    return typeof databaseUrl === "string" && databaseUrl.trim() ? databaseUrl.trim() : "";
+  }
+  async function saveDatabaseUrl(databaseUrl) {
+    await chromeApi.storage.local.set({ [STORAGE_KEYS.databaseUrl]: databaseUrl });
+  }
+  async function clearDatabaseUrl() {
+    await chromeApi.storage.local.remove(STORAGE_KEYS.databaseUrl);
+  }
+  async function isDuplicatePrompt(messageId, now) {
+    if (!messageId) return false;
+    const recent = await getRecentPromptIds();
+    if (isDuplicatePromptId(recent, messageId, now)) return true;
+    await chromeApi.storage.local.set({
+      [STORAGE_KEYS.recentPromptIds]: addRecentPromptId(recent, messageId, now, RECENT_MESSAGE_LIMIT)
+    });
+    return false;
+  }
+  async function getRecentPromptIds() {
+    const { recentPromptIds } = await chromeApi.storage.local.get(STORAGE_KEYS.recentPromptIds);
+    return Array.isArray(recentPromptIds) ? recentPromptIds : [];
+  }
+  async function addPendingIncrement(prompt) {
+    const pending = await getPendingIncrements();
+    pending.push(toPendingIncrement(prompt));
+    await chromeApi.storage.local.set({
+      [STORAGE_KEYS.pendingIncrements]: pending.slice(-RECENT_MESSAGE_LIMIT)
+    });
+  }
+  async function getPendingIncrements() {
+    const { pendingIncrements } = await chromeApi.storage.local.get(STORAGE_KEYS.pendingIncrements);
+    return filterActiveIncrements(Array.isArray(pendingIncrements) ? pendingIncrements : []);
+  }
+  async function clearPendingIncrements() {
+    await chromeApi.storage.local.remove(STORAGE_KEYS.pendingIncrements);
+  }
+  return {
+    ensureAccess,
+    ensureCounterState,
+    getState,
+    saveState,
+    incrementLocal,
+    getDatabaseUrl,
+    saveDatabaseUrl,
+    clearDatabaseUrl,
+    isDuplicatePrompt,
+    addPendingIncrement,
+    getPendingIncrements,
+    clearPendingIncrements
+  };
+}
+
 // node_modules/@neondatabase/serverless/index.mjs
 var So = Object.create;
 var Ie = Object.defineProperty;
@@ -5232,326 +5607,136 @@ var export_escapeIdentifier = ct.escapeIdentifier;
 var export_escapeLiteral = ct.escapeLiteral;
 var export_types = ct.types;
 
-// src/constants.js
-var WINDOW_MS = 3 * 60 * 60 * 1e3;
-var LIMIT = 160;
-var STORAGE_KEYS = {
-  counterState: "counterState",
-  databaseUrl: "databaseUrl"
-};
-var DEFAULT_COUNTER_STATE = {
-  windowStartedAt: null,
-  count: 0,
-  updatedAt: null,
-  syncStatus: "local",
-  syncError: null
-};
-
-// src/background.js
-var pendingPrompts = /* @__PURE__ */ new Map();
-var promptRequestUrl = "*://chatgpt.com/backend-api/f/conversation";
-chrome.runtime.onInstalled.addListener(() => {
-  restrictStorageAccess().catch(() => {
-  });
-  ensureCounterState().catch(() => {
-  });
-});
-chrome.runtime.onStartup.addListener(() => {
-  restrictStorageAccess().catch(() => {
-  });
-  ensureCounterState().catch(() => {
-  });
-});
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => {
-    const prompt = readPromptSignal(details);
-    if (!prompt) return;
-    pendingPrompts.set(details.requestId, {
-      tabId: details.tabId,
-      timeStamp: details.timeStamp,
-      messageId: prompt.messageId,
-      model: prompt.model
-    });
-  },
-  { urls: [promptRequestUrl], types: ["xmlhttprequest"] },
-  ["requestBody"]
-);
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    const pending = pendingPrompts.get(details.requestId);
-    if (!pending) return;
-    pendingPrompts.delete(details.requestId);
-    if (details.statusCode < 200 || details.statusCode >= 300) return;
-    recordPrompt(pending).catch((error) => {
-      console.warn("Failed to record ChatGPT prompt", error);
-    });
-  },
-  { urls: [promptRequestUrl], types: ["xmlhttprequest"] }
-);
-chrome.webRequest.onErrorOccurred.addListener(
-  (details) => {
-    pendingPrompts.delete(details.requestId);
-  },
-  { urls: [promptRequestUrl], types: ["xmlhttprequest"] }
-);
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || typeof message.type !== "string") return false;
-  if (message.type === "pc:get-state") {
-    getDisplayState({ refreshRemote: true }).then((state) => sendResponse({ ok: true, state })).catch((error) => sendResponse({ ok: false, error: describeError(error) }));
-    return true;
+// src/background/sync.js
+function createSyncAdapter({ now = () => Date.now() } = {}) {
+  const schemaReady = /* @__PURE__ */ new Set();
+  let remoteCache = null;
+  function clearCache() {
+    remoteCache = null;
   }
-  if (message.type === "pc:save-database-url") {
-    saveDatabaseUrl(message.databaseUrl).then(() => sendResponse({ ok: true })).catch((error) => sendResponse({ ok: false, error: describeError(error) }));
-    return true;
+  function readFreshCache() {
+    if (!remoteCache) return null;
+    if (now() - remoteCache.fetchedAt > REMOTE_REFRESH_MS) return null;
+    return normalizeCounterState(remoteCache.state, now());
   }
-  if (message.type === "pc:get-database-status") {
-    getDatabaseStatus().then((status) => sendResponse({ ok: true, status })).catch((error) => sendResponse({ ok: false, error: describeError(error) }));
-    return true;
+  function setCache(state) {
+    const normalized = normalizeCounterState(state, now());
+    remoteCache = { state: normalized, fetchedAt: now() };
+    return normalized;
   }
-  if (message.type === "pc:test-database") {
-    testDatabase().then((result) => sendResponse({ ok: true, result })).catch((error) => sendResponse({ ok: false, error: describeError(error) }));
-    return true;
-  }
-  return false;
-});
-async function restrictStorageAccess() {
-  if (chrome.storage.local.setAccessLevel) {
-    await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-  }
-}
-async function ensureCounterState() {
-  const { counterState } = await chrome.storage.local.get(STORAGE_KEYS.counterState);
-  if (!counterState) {
-    await chrome.storage.local.set({ [STORAGE_KEYS.counterState]: DEFAULT_COUNTER_STATE });
-  }
-}
-function readPromptSignal(details) {
-  if (details.method !== "POST") return null;
-  const bodyText = readRequestBody(details.requestBody);
-  if (!bodyText) return null;
-  let body;
-  try {
-    body = JSON.parse(bodyText);
-  } catch {
-    return null;
-  }
-  if (body.action !== "next" || !Array.isArray(body.messages)) return null;
-  const userMessage = body.messages.find((message) => {
-    return message?.author?.role === "user" && message?.content?.content_type;
-  });
-  if (!userMessage) return null;
-  return {
-    messageId: userMessage.id || null,
-    model: typeof body.model === "string" ? body.model : null
-  };
-}
-function readRequestBody(requestBody) {
-  const raw = requestBody?.raw;
-  if (!raw || !raw.length) return "";
-  const decoder = new TextDecoder("utf-8");
-  let text = "";
-  for (const part of raw) {
-    if (part.bytes) text += decoder.decode(part.bytes, { stream: true });
-  }
-  text += decoder.decode();
-  return text;
-}
-async function recordPrompt(prompt) {
-  const now = prompt.timeStamp || Date.now();
-  const { databaseUrl } = await chrome.storage.local.get(STORAGE_KEYS.databaseUrl);
-  if (databaseUrl) {
+  function validateDatabaseUrl(databaseUrl) {
+    let url;
     try {
-      const remoteState = await incrementRemoteCounter(databaseUrl);
-      const state2 = normalizeState({
-        ...remoteState,
-        syncStatus: "synced",
-        syncError: null
-      });
-      await saveState(state2);
-      notifyTab(prompt.tabId, state2);
-      return state2;
-    } catch (error) {
-      const localState = await incrementLocalCounter(now, {
-        syncStatus: "sync-error",
-        syncError: describeError(error)
-      });
-      notifyTab(prompt.tabId, localState);
-      return localState;
+      url = new URL(databaseUrl);
+    } catch {
+      throw new Error("DATABASE_URL is not a valid URL.");
+    }
+    if (!["postgres:", "postgresql:"].includes(url.protocol)) {
+      throw new Error("DATABASE_URL must start with postgres:// or postgresql://.");
+    }
+    if (!url.hostname.endsWith(".neon.tech")) {
+      throw new Error(
+        "This extension can sync directly only with Neon Postgres DATABASE_URL values. Chrome extensions cannot open generic TCP Postgres connections without a server bridge."
+      );
     }
   }
-  const state = await incrementLocalCounter(now, { syncStatus: "local", syncError: null });
-  notifyTab(prompt.tabId, state);
-  return state;
-}
-async function incrementLocalCounter(now, syncPatch) {
-  const current = await getStoredState();
-  const active = isActiveWindow(current, now);
-  const next = normalizeState({
-    windowStartedAt: active ? current.windowStartedAt : now,
-    count: active ? current.count + 1 : 1,
-    updatedAt: now,
-    ...syncPatch
-  }, now);
-  await saveState(next);
-  return next;
-}
-async function getDisplayState({ refreshRemote = false } = {}) {
-  const { databaseUrl } = await chrome.storage.local.get(STORAGE_KEYS.databaseUrl);
-  if (databaseUrl && refreshRemote) {
-    try {
-      const remoteState = await readRemoteCounter(databaseUrl);
-      const state2 = normalizeState({
-        ...remoteState,
-        syncStatus: "synced",
-        syncError: null
-      });
-      await saveState(state2);
-      return state2;
-    } catch (error) {
-      const state2 = normalizeState({
-        ...await getStoredState(),
-        syncStatus: "sync-error",
-        syncError: describeError(error)
-      });
-      await saveState(state2);
-      return state2;
-    }
+  function sqlClient(databaseUrl) {
+    validateDatabaseUrl(databaseUrl);
+    return cs(databaseUrl, { fullResults: false });
   }
-  const state = normalizeState(await getStoredState());
-  await saveState(state);
-  return state;
-}
-async function getStoredState() {
-  const { counterState } = await chrome.storage.local.get(STORAGE_KEYS.counterState);
-  return normalizeState(counterState || DEFAULT_COUNTER_STATE);
-}
-async function saveState(state) {
-  await chrome.storage.local.set({ [STORAGE_KEYS.counterState]: normalizeState(state) });
-}
-function normalizeState(state, now = Date.now()) {
-  const started = Number.isFinite(state?.windowStartedAt) ? state.windowStartedAt : null;
-  const active = started && now - started < WINDOW_MS;
+  async function ensureRemoteSchema(databaseUrl, { force = false } = {}) {
+    if (!force && schemaReady.has(databaseUrl)) return;
+    const sql = sqlClient(databaseUrl);
+    await sql`
+      CREATE TABLE IF NOT EXISTS chatgpt_prompt_counter_meta (
+        id text PRIMARY KEY DEFAULT 'default' CHECK (id = 'default'),
+        schema_version integer NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `;
+    await sql`
+      INSERT INTO chatgpt_prompt_counter_meta (id, schema_version)
+      VALUES ('default', ${SCHEMA_VERSION})
+      ON CONFLICT (id) DO UPDATE
+      SET schema_version = EXCLUDED.schema_version, updated_at = now()
+    `;
+    await sql`
+      CREATE TABLE IF NOT EXISTS chatgpt_prompt_counter_windows (
+        id text PRIMARY KEY DEFAULT 'default' CHECK (id = 'default'),
+        window_started_at timestamptz,
+        count integer NOT NULL DEFAULT 0 CHECK (count >= 0),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `;
+    await sql`
+      INSERT INTO chatgpt_prompt_counter_windows (id, window_started_at, count)
+      VALUES ('default', NULL, 0)
+      ON CONFLICT (id) DO NOTHING
+    `;
+    schemaReady.add(databaseUrl);
+  }
+  async function syncRemoteIncrements(databaseUrl, increments) {
+    const activeIncrements = filterActiveIncrements(increments, now());
+    if (!activeIncrements.length) return readRemoteCounter(databaseUrl);
+    const amount = activeIncrements.length;
+    const firstEventAt = Math.min(...activeIncrements.map((increment) => increment.timeStamp));
+    return incrementRemoteCounter(databaseUrl, { amount, eventAtMs: firstEventAt });
+  }
+  async function incrementRemoteCounter(databaseUrl, { amount = 1, eventAtMs = now() } = {}) {
+    await ensureRemoteSchema(databaseUrl);
+    const sql = sqlClient(databaseUrl);
+    const rows = await sql`
+      UPDATE chatgpt_prompt_counter_windows
+      SET
+        window_started_at = CASE
+          WHEN window_started_at IS NULL OR window_started_at <= to_timestamp(${eventAtMs / 1e3}) - interval '3 hours'
+            THEN to_timestamp(${eventAtMs / 1e3})
+          ELSE window_started_at
+        END,
+        count = CASE
+          WHEN window_started_at IS NULL OR window_started_at <= to_timestamp(${eventAtMs / 1e3}) - interval '3 hours'
+            THEN ${amount}
+          ELSE count + ${amount}
+        END,
+        updated_at = now()
+      WHERE id = 'default'
+      RETURNING
+        count,
+        floor(extract(epoch from window_started_at) * 1000)::bigint AS window_started_at_ms,
+        floor(extract(epoch from updated_at) * 1000)::bigint AS updated_at_ms
+    `;
+    return rowToState(rows[0]);
+  }
+  async function readRemoteCounter(databaseUrl) {
+    await ensureRemoteSchema(databaseUrl);
+    const sql = sqlClient(databaseUrl);
+    const rows = await sql`
+      SELECT
+        CASE
+          WHEN window_started_at IS NULL OR window_started_at <= now() - interval '3 hours'
+            THEN 0
+          ELSE count
+        END AS count,
+        CASE
+          WHEN window_started_at IS NULL OR window_started_at <= now() - interval '3 hours'
+            THEN NULL
+          ELSE floor(extract(epoch from window_started_at) * 1000)::bigint
+        END AS window_started_at_ms,
+        floor(extract(epoch from updated_at) * 1000)::bigint AS updated_at_ms
+      FROM chatgpt_prompt_counter_windows
+      WHERE id = 'default'
+    `;
+    return rowToState(rows[0]);
+  }
   return {
-    windowStartedAt: active ? started : null,
-    count: active ? Math.max(0, Number(state?.count) || 0) : 0,
-    updatedAt: Number.isFinite(state?.updatedAt) ? state.updatedAt : now,
-    syncStatus: state?.syncStatus || "local",
-    syncError: state?.syncError || null,
-    limit: LIMIT,
-    windowMs: WINDOW_MS
+    clearCache,
+    readFreshCache,
+    setCache,
+    validateDatabaseUrl,
+    ensureRemoteSchema,
+    syncRemoteIncrements,
+    readRemoteCounter
   };
-}
-function isActiveWindow(state, now = Date.now()) {
-  return Number.isFinite(state?.windowStartedAt) && now - state.windowStartedAt < WINDOW_MS;
-}
-function notifyTab(tabId, state) {
-  if (!Number.isInteger(tabId) || tabId < 0) return;
-  chrome.tabs.sendMessage(tabId, { type: "pc:state", state }).catch(() => {
-  });
-}
-async function saveDatabaseUrl(databaseUrl) {
-  const trimmed = String(databaseUrl || "").trim();
-  if (trimmed) validateDatabaseUrl(trimmed);
-  await chrome.storage.local.set({ [STORAGE_KEYS.databaseUrl]: trimmed });
-  if (!trimmed) {
-    await saveState({ ...DEFAULT_COUNTER_STATE, syncStatus: "local" });
-  }
-}
-async function getDatabaseStatus() {
-  const { databaseUrl } = await chrome.storage.local.get(STORAGE_KEYS.databaseUrl);
-  return { isSet: Boolean(databaseUrl) };
-}
-async function testDatabase() {
-  const { databaseUrl } = await chrome.storage.local.get(STORAGE_KEYS.databaseUrl);
-  if (!databaseUrl) throw new Error("DATABASE_URL is not set.");
-  validateDatabaseUrl(databaseUrl);
-  await ensureRemoteSchema(databaseUrl);
-  const state = await readRemoteCounter(databaseUrl);
-  const normalized = normalizeState({ ...state, syncStatus: "synced", syncError: null });
-  await saveState(normalized);
-  return { state: normalized };
-}
-function validateDatabaseUrl(databaseUrl) {
-  let url;
-  try {
-    url = new URL(databaseUrl);
-  } catch {
-    throw new Error("DATABASE_URL is not a valid URL.");
-  }
-  if (!["postgres:", "postgresql:"].includes(url.protocol)) {
-    throw new Error("DATABASE_URL must start with postgres:// or postgresql://.");
-  }
-  if (!url.hostname.endsWith(".neon.tech")) {
-    throw new Error(
-      "This extension can sync directly only with Neon Postgres DATABASE_URL values. Chrome extensions cannot open generic TCP Postgres connections without a server bridge."
-    );
-  }
-}
-function sqlClient(databaseUrl) {
-  validateDatabaseUrl(databaseUrl);
-  return cs(databaseUrl, { fullResults: false });
-}
-async function ensureRemoteSchema(databaseUrl) {
-  const sql = sqlClient(databaseUrl);
-  await sql`
-    CREATE TABLE IF NOT EXISTS chatgpt_prompt_counter_windows (
-      id text PRIMARY KEY DEFAULT 'default' CHECK (id = 'default'),
-      window_started_at timestamptz,
-      count integer NOT NULL DEFAULT 0 CHECK (count >= 0),
-      updated_at timestamptz NOT NULL DEFAULT now()
-    )
-  `;
-  await sql`
-    INSERT INTO chatgpt_prompt_counter_windows (id, window_started_at, count)
-    VALUES ('default', NULL, 0)
-    ON CONFLICT (id) DO NOTHING
-  `;
-}
-async function incrementRemoteCounter(databaseUrl) {
-  await ensureRemoteSchema(databaseUrl);
-  const sql = sqlClient(databaseUrl);
-  const rows = await sql`
-    UPDATE chatgpt_prompt_counter_windows
-    SET
-      window_started_at = CASE
-        WHEN window_started_at IS NULL OR window_started_at <= now() - interval '3 hours'
-          THEN now()
-        ELSE window_started_at
-      END,
-      count = CASE
-        WHEN window_started_at IS NULL OR window_started_at <= now() - interval '3 hours'
-          THEN 1
-        ELSE count + 1
-      END,
-      updated_at = now()
-    WHERE id = 'default'
-    RETURNING
-      count,
-      floor(extract(epoch from window_started_at) * 1000)::bigint AS window_started_at_ms,
-      floor(extract(epoch from updated_at) * 1000)::bigint AS updated_at_ms
-  `;
-  return rowToState(rows[0]);
-}
-async function readRemoteCounter(databaseUrl) {
-  await ensureRemoteSchema(databaseUrl);
-  const sql = sqlClient(databaseUrl);
-  const rows = await sql`
-    SELECT
-      CASE
-        WHEN window_started_at IS NULL OR window_started_at <= now() - interval '3 hours'
-          THEN 0
-        ELSE count
-      END AS count,
-      CASE
-        WHEN window_started_at IS NULL OR window_started_at <= now() - interval '3 hours'
-          THEN NULL
-        ELSE floor(extract(epoch from window_started_at) * 1000)::bigint
-      END AS window_started_at_ms,
-      floor(extract(epoch from updated_at) * 1000)::bigint AS updated_at_ms
-    FROM chatgpt_prompt_counter_windows
-    WHERE id = 'default'
-  `;
-  return rowToState(rows[0]);
 }
 function rowToState(row) {
   return {
@@ -5565,8 +5750,158 @@ function toNumberOrNull(value) {
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 }
-function describeError(error) {
-  if (!error) return "Unknown error";
-  if (typeof error === "string") return error;
-  return error.message || String(error);
+
+// src/background/messages.js
+function registerMessageHandlers(chromeApi, controller) {
+  chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message.type !== "string") return false;
+    const handler = getHandler(message, controller);
+    if (!handler) return false;
+    handler().then((payload) => sendResponse({ ok: true, ...payload })).catch((error) => sendResponse({ ok: false, error: describeError(error) }));
+    return true;
+  });
 }
+function getHandler(message, controller) {
+  if (message.type === "pc:get-state") {
+    return async () => ({ state: await controller.getDisplayState({ refreshRemote: Boolean(message.refreshRemote) }) });
+  }
+  if (message.type === "pc:save-database-url") {
+    return async () => {
+      await controller.saveDatabaseUrl(message.databaseUrl);
+      return {};
+    };
+  }
+  if (message.type === "pc:clear-database-url") {
+    return async () => {
+      await controller.clearDatabaseUrl();
+      return {};
+    };
+  }
+  if (message.type === "pc:get-database-status") {
+    return async () => ({ status: await controller.getDatabaseStatus() });
+  }
+  if (message.type === "pc:get-debug-info") {
+    return async () => ({ debug: await controller.getDebugInfo() });
+  }
+  if (message.type === "pc:test-database") {
+    return async () => ({ result: await controller.testDatabase() });
+  }
+  return null;
+}
+
+// src/background/alarms.js
+async function scheduleResetAlarm(chromeApi, state) {
+  if (!chromeApi.alarms) return;
+  const resetAt = getResetAt(state);
+  if (!resetAt) {
+    await chromeApi.alarms.clear(RESET_ALARM_NAME);
+    return;
+  }
+  await chromeApi.alarms.create(RESET_ALARM_NAME, { when: resetAt + 250 });
+}
+function registerResetAlarm(chromeApi, { getState, saveState, broadcastState: broadcastState2 }) {
+  if (!chromeApi.alarms) return;
+  chromeApi.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== RESET_ALARM_NAME) return;
+    (async () => {
+      const state = normalizeCounterState(await getState());
+      await saveState(state);
+      await scheduleResetAlarm(chromeApi, state);
+      await broadcastState2(state);
+    })().catch(() => {
+    });
+  });
+}
+
+// src/background/app.js
+function setupBackground(chromeApi = chrome) {
+  const pendingPrompts = /* @__PURE__ */ new Map();
+  const enqueue = createPromiseQueue();
+  const storage = createStorageAdapter(chromeApi, {
+    onStateSaved: (state) => scheduleResetAlarm(chromeApi, state)
+  });
+  const sync = createSyncAdapter();
+  const controller = createCounterController({
+    storage,
+    sync,
+    enqueue,
+    notifyTab: (tabId, state) => notifyTab(chromeApi, tabId, state),
+    broadcastState: (state) => broadcastState(chromeApi, state),
+    scheduleResetAlarm: (state) => scheduleResetAlarm(chromeApi, state)
+  });
+  storage.ensureAccess().catch(() => {
+  });
+  storage.ensureCounterState().catch(() => {
+  });
+  chromeApi.runtime.onInstalled.addListener(() => {
+    storage.ensureAccess().catch(() => {
+    });
+    storage.ensureCounterState().catch(() => {
+    });
+  });
+  chromeApi.runtime.onStartup.addListener(() => {
+    storage.ensureAccess().catch(() => {
+    });
+    storage.ensureCounterState().catch(() => {
+    });
+  });
+  chromeApi.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      const prompt = readPromptSignal(details);
+      if (!prompt) return;
+      const pending = {
+        tabId: details.tabId,
+        timeStamp: details.timeStamp || Date.now(),
+        messageId: prompt.messageId,
+        model: prompt.model
+      };
+      pendingPrompts.set(details.requestId, pending);
+      chromeApi.storage.session.set({ [pendingRequestKey(details.requestId)]: pending }).catch(() => {
+      });
+    },
+    { urls: promptRequestUrls, types: ["xmlhttprequest"] },
+    ["requestBody"]
+  );
+  chromeApi.webRequest.onCompleted.addListener(
+    (details) => {
+      handleCompletedRequest(chromeApi, pendingPrompts, controller, details).catch((error) => {
+        console.warn("Failed to record ChatGPT prompt", describeError(error));
+      });
+    },
+    { urls: promptRequestUrls, types: ["xmlhttprequest"] }
+  );
+  chromeApi.webRequest.onErrorOccurred.addListener(
+    (details) => {
+      pendingPrompts.delete(details.requestId);
+      chromeApi.storage.session.remove(pendingRequestKey(details.requestId)).catch(() => {
+      });
+    },
+    { urls: promptRequestUrls, types: ["xmlhttprequest"] }
+  );
+  registerMessageHandlers(chromeApi, controller);
+  registerResetAlarm(chromeApi, {
+    getState: storage.getState,
+    saveState: storage.saveState,
+    broadcastState: (state) => broadcastState(chromeApi, state)
+  });
+}
+async function handleCompletedRequest(chromeApi, pendingPrompts, controller, details) {
+  const pending = await takePendingPrompt(chromeApi, pendingPrompts, details.requestId);
+  if (!pending) return;
+  if (details.statusCode < 200 || details.statusCode >= 300) return;
+  await controller.recordPrompt(pending);
+}
+async function takePendingPrompt(chromeApi, pendingPrompts, requestId) {
+  const fromMemory = pendingPrompts.get(requestId);
+  pendingPrompts.delete(requestId);
+  const key = pendingRequestKey(requestId);
+  const fromSession = fromMemory ? null : (await chromeApi.storage.session.get(key))[key];
+  await chromeApi.storage.session.remove(key);
+  return fromMemory || fromSession || null;
+}
+function pendingRequestKey(requestId) {
+  return `pendingRequest:${requestId}`;
+}
+
+// src/background.js
+setupBackground();

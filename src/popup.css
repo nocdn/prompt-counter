@@ -5,7 +5,12 @@
 body {
   margin: 0;
   min-width: 360px;
-  font: 13px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font:
+    13px system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
   color: #111;
   background: #fff;
 }
@@ -43,9 +48,43 @@ button {
   color: #555;
 }
 
+.warning {
+  margin-top: 6px;
+  color: #6b5d00;
+  line-height: 1.35;
+}
+
 .test-row {
   align-items: center;
   display: flex;
   gap: 6px;
   margin-top: 6px;
+}
+
+.test-row .status {
+  margin-top: 0;
+}
+
+.debug-panel {
+  border-top: 1px solid #ddd;
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.debug-panel div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 6px;
+}
+
+.debug-panel span {
+  color: #555;
+}
+
+.debug-panel strong {
+  font-weight: 500;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }

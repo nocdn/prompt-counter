@@ -1,25 +1,37 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Prompt Counter</title>
-    <link rel="stylesheet" href="popup.css">
+    <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
     <main>
       <form id="settings-form">
         <div class="row">
-          <input id="database-url" type="password" placeholder="DATABASE_URL" autocomplete="off">
+          <input id="database-url" type="password" placeholder="DATABASE_URL" autocomplete="off" />
           <button id="save" type="submit">Save</button>
         </div>
         <div id="save-status" class="status">Not set</div>
+        <div class="warning">
+          Neon DATABASE_URL values are saved in this browser profile so sync continues after Chrome restarts.
+        </div>
       </form>
 
       <div id="test-row" class="test-row" hidden>
         <button id="test" type="button">Test</button>
+        <button id="clear" type="button">Clear</button>
         <span id="test-status" class="status"></span>
       </div>
+
+      <section class="debug-panel" aria-label="Debug info">
+        <div><span>Count</span><strong id="debug-count">0/160</strong></div>
+        <div><span>Reset</span><strong id="debug-reset">None</strong></div>
+        <div><span>Sync</span><strong id="debug-sync">local</strong></div>
+        <div><span>Pending</span><strong id="debug-pending">0</strong></div>
+        <div><span>Error</span><strong id="debug-error">None</strong></div>
+      </section>
     </main>
     <script type="module" src="popup.js"></script>
   </body>

@@ -4,15 +4,15 @@ const COUNTER_ID = "chatgpt-prompt-counter-inline";
 let counterEl = null;
 let latestState = null;
 let expiryTimer = null;
+let lastRenderedText = null;
+let lastRenderedTitle = null;
+let lastRemoteRefreshAt = 0;
 
 install();
 
 function install() {
   ensureCounter();
-  requestState();
-
-  const observer = new MutationObserver(() => ensureCounter());
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  requestState({ refreshRemote: true });
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type === "pc:state") {
@@ -20,7 +20,18 @@ function install() {
     }
   });
 
-  window.setInterval(requestState, 30000);
+  window.setInterval(ensureCounter, 1000);
+  window.setInterval(() => requestState({ refreshRemote: shouldRefreshRemote() }), 30000);
+  window.addEventListener("pageshow", () => {
+    ensureCounter();
+    requestState({ refreshRemote: true });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      ensureCounter();
+      requestState({ refreshRemote: true });
+    }
+  });
 }
 
 function ensureCounter() {
@@ -46,32 +57,55 @@ function ensureCounter() {
 }
 
 function findHeaderActions() {
-  return document.getElementById("conversation-header-actions");
+  return (
+    document.getElementById("conversation-header-actions") ||
+    document.querySelector('[data-testid="thread-header-right-actions"]') ||
+    document.querySelector('[data-testid="thread-header-right-actions-container"]')
+  );
 }
 
-async function requestState() {
+async function requestState({ refreshRemote = false } = {}) {
+  if (refreshRemote) lastRemoteRefreshAt = Date.now();
+
   try {
-    const response = await chrome.runtime.sendMessage({ type: "pc:get-state" });
+    const response = await chrome.runtime.sendMessage({ type: "pc:get-state", refreshRemote });
     if (response?.ok) renderState(response.state);
   } catch {
     renderState(latestState);
   }
 }
 
+function shouldRefreshRemote() {
+  const now = Date.now();
+  if (now - lastRemoteRefreshAt < 60000) return false;
+  lastRemoteRefreshAt = now;
+  return true;
+}
+
 function renderState(state) {
   latestState = normalizeState(state);
   if (!counterEl) return;
 
-  counterEl.textContent = `${latestState.count}/${latestState.limit}`;
+  const nextText = `${latestState.count}/${latestState.limit}`;
+  if (lastRenderedText !== nextText || counterEl.textContent !== nextText) {
+    counterEl.textContent = nextText;
+    lastRenderedText = nextText;
+  }
 
+  let nextTitle;
   if (latestState.windowStartedAt) {
     const resetAt = new Date(latestState.windowStartedAt + latestState.windowMs);
-    counterEl.title = `ChatGPT prompts used in this three hour window. Resets at ${resetAt.toLocaleTimeString([], {
+    nextTitle = `ChatGPT prompts used in this three hour window. Resets at ${resetAt.toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit"
     })}.`;
   } else {
-    counterEl.title = "No active three hour ChatGPT prompt window.";
+    nextTitle = "No active three hour ChatGPT prompt window.";
+  }
+
+  if (lastRenderedTitle !== nextTitle || counterEl.title !== nextTitle) {
+    counterEl.title = nextTitle;
+    lastRenderedTitle = nextTitle;
   }
 
   scheduleExpiry(latestState);
