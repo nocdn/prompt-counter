@@ -42,8 +42,8 @@
     if (!counterEl) {
       counterEl = document.createElement("span");
       counterEl.id = COUNTER_ID;
-      counterEl.setAttribute("aria-label", "ChatGPT prompts used in this three hour window");
-      counterEl.title = "ChatGPT prompts used in this three hour window";
+      counterEl.setAttribute("aria-label", "Prompts used in this three hour window");
+      counterEl.title = "Prompts used in this three hour window";
       counterEl.textContent = `0/${LIMIT}`;
     }
     if (counterEl.parentElement !== parent || parent.firstElementChild !== counterEl) {
@@ -80,12 +80,12 @@
     let nextTitle;
     if (latestState.windowStartedAt) {
       const resetAt = new Date(latestState.windowStartedAt + latestState.windowMs);
-      nextTitle = `ChatGPT prompts used in this three hour window. Resets at ${resetAt.toLocaleTimeString([], {
+      nextTitle = `Prompts used in this three hour window. Resets at ${resetAt.toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit"
       })}.`;
     } else {
-      nextTitle = "No active three hour ChatGPT prompt window.";
+      nextTitle = "No active three hour prompt window.";
     }
     if (lastRenderedTitle !== nextTitle || counterEl.title !== nextTitle) {
       counterEl.title = nextTitle;

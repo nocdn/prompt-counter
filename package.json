@@ -2,7 +2,7 @@
   "name": "chatgpt-prompt-counter",
   "version": "0.1.0",
   "private": true,
-  "description": "Chrome extension that counts ChatGPT prompts in a three-hour window.",
+  "description": "Chrome extension that counts prompts in a three-hour window.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",

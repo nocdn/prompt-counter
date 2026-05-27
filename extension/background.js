@@ -5865,7 +5865,7 @@ function setupBackground(chromeApi = chrome) {
   chromeApi.webRequest.onCompleted.addListener(
     (details) => {
       handleCompletedRequest(chromeApi, pendingPrompts, controller, details).catch((error) => {
-        console.warn("Failed to record ChatGPT prompt", describeError(error));
+        console.warn("Failed to record prompt", describeError(error));
       });
     },
     { urls: promptRequestUrls, types: ["xmlhttprequest"] }

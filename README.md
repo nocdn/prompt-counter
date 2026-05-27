@@ -1,6 +1,6 @@
-# ChatGPT Prompt Counter
+# Prompt Counter
 
-Chrome Manifest V3 extension that counts completed ChatGPT prompt sends in a fixed three-hour window. The first counted prompt starts the window; after three hours the display returns to `0/160` until the next prompt starts a new window.
+Chrome Manifest V3 extension that counts completed prompt sends in a fixed three-hour window. The first counted prompt starts the window; after three hours the display returns to `0/160` until the next prompt starts a new window.
 
 ## Build
 
@@ -23,9 +23,9 @@ This runs ESLint, the automated state-machine tests, Prettier checks, and the ex
 
 The service worker observes, but does not block or modify, `POST https://chatgpt.com/backend-api/f/conversation` and `POST https://chat.openai.com/backend-api/f/conversation` requests. It counts a request only after Chrome reports the request completed with a 2xx status and the JSON body looks like a user prompt send.
 
-The inline counter is inserted as the first item in ChatGPT's conversation header actions.
+The inline counter is inserted as the first item in the conversation header actions.
 
-The service worker also schedules a Chrome alarm at the active window reset time so open ChatGPT tabs are updated even if the content page timer is not running.
+The service worker also schedules a Chrome alarm at the active window reset time so open tabs are updated even if the content page timer is not running.
 
 ## Optional Sync
 

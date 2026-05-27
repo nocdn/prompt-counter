@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "ChatGPT Prompt Counter",
+  "name": "Prompt Counter",
   "version": "0.1.0",
-  "description": "Counts ChatGPT prompts sent in a fixed three-hour window.",
+  "description": "Counts prompts sent in a fixed three-hour window.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "webRequest", "alarms"],
   "host_permissions": [
@@ -15,7 +15,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "ChatGPT Prompt Counter",
+    "default_title": "Prompt Counter",
     "default_popup": "popup.html"
   },
   "content_scripts": [
