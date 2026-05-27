@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Prompt Counter</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <form id="settings-form">
+        <div class="row">
+          <input id="database-url" type="password" placeholder="DATABASE_URL" autocomplete="off">
+          <button id="save" type="submit">Save</button>
+        </div>
+        <div id="save-status" class="status">Not set</div>
+      </form>
+
+      <div id="test-row" class="test-row" hidden>
+        <button id="test" type="button">Test</button>
+        <span id="test-status" class="status"></span>
+      </div>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

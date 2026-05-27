@@ -1,0 +1,51 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 360px;
+  font: 13px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #111;
+  background: #fff;
+}
+
+main {
+  padding: 10px;
+}
+
+.row {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+}
+
+input,
+button {
+  height: 30px;
+  font: inherit;
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px;
+}
+
+button {
+  flex: 0 0 auto;
+  padding: 4px 12px;
+}
+
+.status {
+  margin-top: 6px;
+  min-height: 16px;
+  color: #555;
+}
+
+.test-row {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}

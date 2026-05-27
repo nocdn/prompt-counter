@@ -1,0 +1,13 @@
+#chatgpt-prompt-counter-inline {
+  align-items: center;
+  color: var(--text-tertiary, #8a8f98);
+  display: inline-flex;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 400;
+  height: 36px;
+  line-height: 20px;
+  margin-inline-end: 8px;
+  user-select: none;
+  white-space: nowrap;
+}
